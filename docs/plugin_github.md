@@ -17,7 +17,7 @@ This plugin also validates **Forgejo Actions** OIDC tokens. Forgejo emits the sa
 | `audiences` | string array | **yes** | Expected JWT audience values. At least one entry required. |
 | `allowedRepositoryOwners` | string array | see note | GitHub organizations/users allowed. Supports trailing wildcard (`*`). At least one of `allowedRepositories` or `allowedRepositoryOwners` must be set. |
 | `allowedRepositories` | string array | see note | Repositories allowed in `owner/name` format. Supports trailing wildcard (`*`). At least one required if `allowedRepositoryOwners` is empty. |
-| `allowedRepositoryVisibilities` | string array | no | Allowed values of the `repository_visibility` claim: `public`, `private`, `internal`. Exact match, no wildcard. If empty, visibility is not checked. A token without the claim is rejected, so leave it empty for an issuer that does not emit it. |
+| `allowedRepositoryVisibilities` | string array | no | Allowed values of the `repository_visibility` claim: `public`, `private`, `internal`. Exact match, no wildcard. If unset or empty, visibility is not checked; a blank list item is a configuration error. A token without the claim is rejected, so leave it empty for an issuer that does not emit it. |
 
 The token must match **every** list that is set (AND logic).
 
@@ -93,7 +93,8 @@ auth:
 
 ## Security considerations
 
-- Set `allowedRepositoryVisibilities` to `private` and `internal` when the allow-lists cover a whole organization. Otherwise a public repository of that organization passes validation. Workflows triggered by a pull request from a fork normally cannot request an OIDC token, but two cases remain: a `pull_request_target` (or similar) workflow that runs with the base repository's permissions and checks out or executes code from the pull request, and a private repository that is later made public while its allow-list entry stays in place. A registration entry can also require the `repository_visibility` selector, but only entries that include it are protected. This setting applies to every entry, so a repository that is later made public stops receiving SVIDs even if its entry does not check visibility.
+- If an organization-wide allowlist should trust only non-public repositories, set `allowedRepositoryVisibilities` to `private` and `internal`. The plugin rejects tokens reporting `public` even if a registration entry does not require the `repository_visibility` selector. The check uses the visibility recorded in the token: unexpired tokens issued before the repository became public may still pass, and existing SVIDs are not revoked.
+- Repository visibility does not establish workflow trust. Keep untrusted pull request code out of privileged workflows such as `pull_request_target`, even in repositories covered by the visibility allowlist.
 - Use `repository_id` and `repository_owner_id` selectors for registration entry matching rather than `repository` / `repository_owner` — numeric IDs are immutable across renames and transfers.
 - `actor` and `actor_id` represent the human who *triggered* the workflow, not the workload identity. Do not use these as the sole discriminator in registration entries.
 - `workflow` is a mutable display name; prefer `job_workflow_ref` which is keyed on file path.

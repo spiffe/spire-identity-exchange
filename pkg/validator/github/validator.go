@@ -70,7 +70,42 @@ type Config struct {
 }
 
 func (c *Config) Unmarshal(raw *yaml.Node) error {
+	if err := rejectNullItems(raw, "allowedRepositoryVisibilities"); err != nil {
+		return err
+	}
 	return raw.Decode(c)
+}
+
+// rejectNullItems fails when the sequence under key holds a null item.
+func rejectNullItems(raw *yaml.Node, key string) error {
+	mapping := resolveAlias(raw)
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value != key {
+			continue
+		}
+		seq := resolveAlias(mapping.Content[i+1])
+		if seq == nil || seq.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range seq.Content {
+			item = resolveAlias(item)
+			if item != nil && item.Kind == yaml.ScalarNode && item.ShortTag() == "!!null" {
+				return fmt.Errorf("%s: empty entry on line %d", key, item.Line)
+			}
+		}
+	}
+	return nil
+}
+
+// resolveAlias follows a YAML alias to the node it refers to.
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
 }
 
 func (c *Config) ValidateConfig() error {

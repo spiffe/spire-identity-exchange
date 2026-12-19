@@ -1,10 +1,19 @@
 package github
 
 import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
 	"testing"
+	"time"
 
+	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
+
+	"github.com/spiffe/spire-identity-exchange/pkg/validator"
 )
 
 func TestNewValidator(t *testing.T) {
@@ -431,3 +440,128 @@ func TestCheckAllowLists(t *testing.T) {
 	}
 }
 
+// loadConfig decodes a plugin config the way the config loader does.
+func loadConfig(t *testing.T, doc string) (*Config, error) {
+	t.Helper()
+	var node yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(doc), &node))
+	require.Len(t, node.Content, 1)
+	cfg := &Config{}
+	if err := cfg.Unmarshal(node.Content[0]); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func TestConfig_Unmarshal_Visibilities(t *testing.T) {
+	const base = "audiences: [test-aud]\nallowedRepositoryOwners: [my-org]\n"
+
+	tests := []struct {
+		name      string
+		doc       string
+		expect    []string
+		expectErr bool
+	}{
+		{
+			name:   "list",
+			doc:    base + "allowedRepositoryVisibilities:\n  - private\n  - internal\n",
+			expect: []string{"private", "internal"},
+		},
+		{
+			name: "unset",
+			doc:  base,
+		},
+		{
+			// The decoder drops a null item, which would leave the list empty
+			// and the check off.
+			name:      "only_blank_item_rejected",
+			doc:       base + "allowedRepositoryVisibilities:\n  -\n",
+			expectErr: true,
+		},
+		{
+			name:      "blank_item_among_values_rejected",
+			doc:       base + "allowedRepositoryVisibilities:\n  - private\n  -\n",
+			expectErr: true,
+		},
+		{
+			name:      "tilde_item_rejected",
+			doc:       base + "allowedRepositoryVisibilities: [~]\n",
+			expectErr: true,
+		},
+		{
+			name:      "blank_item_behind_alias_rejected",
+			doc:       "vis: &vis\n  -\n" + base + "allowedRepositoryVisibilities: *vis\n",
+			expectErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadConfig(t, tt.doc)
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "allowedRepositoryVisibilities")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expect, cfg.AllowedRepositoryVisibilities)
+		})
+	}
+}
+
+// staticKeyProvider serves one public key for every key ID.
+type staticKeyProvider struct {
+	key crypto.PublicKey
+}
+
+func (p staticKeyProvider) GetKey(context.Context, string) (crypto.PublicKey, error) {
+	return p.key, nil
+}
+
+// TestValidate_Visibility loads the config from YAML and validates signed
+// tokens, so it fails if the visibility list is not carried from the config
+// through to the check.
+func TestValidate_Visibility(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	cfg, err := loadConfig(t, `
+audiences: ["test-aud"]
+allowedRepositories: ["my-org/*"]
+allowedRepositoryVisibilities: ["private"]
+`)
+	require.NoError(t, err)
+	cfg.KeyProvider = staticKeyProvider{key: &key.PublicKey}
+	require.NoError(t, cfg.ValidateConfig())
+
+	v, err := cfg.NewValidator()
+	require.NoError(t, err)
+
+	sign := func(visibility string) string {
+		now := time.Now()
+		token := gojwt.NewWithClaims(gojwt.SigningMethodRS256, gojwt.MapClaims{
+			"iss":                   DefaultIssuer,
+			"sub":                   "repo:my-org/my-repo:ref:refs/heads/main",
+			"aud":                   "test-aud",
+			"exp":                   now.Add(time.Hour).Unix(),
+			"iat":                   now.Unix(),
+			"nbf":                   now.Unix(),
+			"jti":                   "jti-" + visibility,
+			"repository":            "my-org/my-repo",
+			"repository_owner":      "my-org",
+			"repository_visibility": visibility,
+		})
+		token.Header["kid"] = "test-kid"
+		signed, err := token.SignedString(key)
+		require.NoError(t, err)
+		return signed
+	}
+
+	claims, err := v.Validate(context.Background(), sign("private"), validator.X509Purpose())
+	require.NoError(t, err)
+	assert.Equal(t, "private", claims.GetRaw()["repository_visibility"])
+
+	_, err = v.Validate(context.Background(), sign("public"), validator.X509Purpose())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `repository visibility "public"`)
+}
