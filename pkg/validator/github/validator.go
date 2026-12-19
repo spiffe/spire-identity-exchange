@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/spiffe/spire-identity-exchange/pkg/validator"
@@ -52,6 +53,10 @@ type Config struct {
 	Audiences                    []string `yaml:"audiences"`
 	AllowedRepositoryOwners      []string `yaml:"allowedRepositoryOwners"`
 	AllowedRepositories          []string `yaml:"allowedRepositories"`
+	// AllowedRepositoryVisibilities restricts tokens by the repository_visibility
+	// claim ("public", "private" or "internal"). Values are matched exactly, with
+	// no wildcard. If empty, visibility is not checked.
+	AllowedRepositoryVisibilities []string `yaml:"allowedRepositoryVisibilities"`
 	// KeyProvider allows injecting a custom key provider (e.g., one with
 	// background refresh and fail-closed semantics). If nil, a default
 	// on-demand JWKS fetching provider is used.
@@ -94,12 +99,29 @@ func (c *Config) ValidateConfig() error {
 	if len(c.AllowedRepositories) == 0 && len(c.AllowedRepositoryOwners) == 0 {
 		return errors.New("at least one of allowedRepositories or allowedRepositoryOwners must be specified")
 	}
+	if err := validateVisibilities(c.AllowedRepositoryVisibilities); err != nil {
+		return err
+	}
 	if err := spiffetls.ValidateDiscoverySPIFFEID(c.DiscoverySPIFFEID); err != nil {
 		return err
 	}
 	if c.DiscoverySPIFFEID != "" && c.workloadAPISocketPath() == "" {
 		return errors.New("a workload API socket path must be available when discoverySPIFFEID is set; " +
 			"set agentWorkloadSocketPath on the plugin or spire.agentWorkloadSocketPath on the server")
+	}
+	return nil
+}
+
+// repositoryVisibilities are the values GitHub sets in the repository_visibility claim.
+var repositoryVisibilities = []string{"public", "private", "internal"}
+
+// validateVisibilities rejects anything that is not a GitHub visibility value,
+// so a typo or a wildcard fails at startup instead of rejecting every token.
+func validateVisibilities(visibilities []string) error {
+	for _, vis := range visibilities {
+		if !slices.Contains(repositoryVisibilities, vis) {
+			return fmt.Errorf("allowedRepositoryVisibilities: %q is not one of %v", vis, repositoryVisibilities)
+		}
 	}
 	return nil
 }
@@ -130,9 +152,10 @@ func NewValidatorConfigFromJson(rawConfig json.RawMessage) (*Validator, error) {
 // Validator validates GitHub Actions OIDC tokens.
 // It implements validator.TokenValidator and validator.SelectorGenerator.
 type Validator struct {
-	jwtValidator            *jwtvalidator.Validator
-	allowedRepositoryOwners []string
-	allowedRepositories     []string
+	jwtValidator                  *jwtvalidator.Validator
+	allowedRepositoryOwners       []string
+	allowedRepositories           []string
+	allowedRepositoryVisibilities []string
 }
 
 // NewValidator creates a new GitHub OIDC validator.
@@ -143,6 +166,9 @@ func NewValidator(cfg Config) (*Validator, error) {
 	}
 	if len(cfg.AllowedRepositories) == 0 && len(cfg.AllowedRepositoryOwners) == 0 {
 		return nil, fmt.Errorf("at least one of allowed_repositories or allowed_repository_owners must be configured")
+	}
+	if err := validateVisibilities(cfg.AllowedRepositoryVisibilities); err != nil {
+		return nil, err
 	}
 
 	// When a discovery SPIFFE ID is configured, supply an HTTP client whose TLS
@@ -176,9 +202,10 @@ func NewValidator(cfg Config) (*Validator, error) {
 	}
 
 	return &Validator{
-		jwtValidator:            jv,
-		allowedRepositoryOwners: cfg.AllowedRepositoryOwners,
-		allowedRepositories:     cfg.AllowedRepositories,
+		jwtValidator:                  jv,
+		allowedRepositoryOwners:       cfg.AllowedRepositoryOwners,
+		allowedRepositories:           cfg.AllowedRepositories,
+		allowedRepositoryVisibilities: cfg.AllowedRepositoryVisibilities,
 	}, nil
 }
 
@@ -198,8 +225,8 @@ func (v *Validator) Validate(ctx context.Context, token string, purpose validato
 	return claims, nil
 }
 
-// checkAllowLists enforces AND logic: when both lists are configured,
-// the token must match both owner and repository.
+// checkAllowLists enforces AND logic: the token must match every list that
+// is configured (owner, repository, visibility).
 func (v *Validator) checkAllowLists(raw map[string]interface{}) error {
 	if len(v.allowedRepositoryOwners) > 0 {
 		owner, _ := raw["repository_owner"].(string)
@@ -213,6 +240,11 @@ func (v *Validator) checkAllowLists(raw map[string]interface{}) error {
 			return fmt.Errorf("repository %q is not in the allowed list", repo)
 		}
 	}
+	if len(v.allowedRepositoryVisibilities) > 0 {
+		visibility, _ := raw["repository_visibility"].(string)
+		if !slices.Contains(v.allowedRepositoryVisibilities, visibility) {
+			return fmt.Errorf("repository visibility %q is not in the allowed list", visibility)
+		}
+	}
 	return nil
 }
-

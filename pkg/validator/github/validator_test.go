@@ -52,6 +52,35 @@ func TestNewValidator(t *testing.T) {
 			errMsg:    "at least one of allowed_repositories or allowed_repository_owners must be configured",
 		},
 		{
+			name: "valid_config_with_visibilities",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"private", "internal"},
+			},
+			expectErr: false,
+		},
+		{
+			name: "unknown_visibility",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"Private"},
+			},
+			expectErr: true,
+			errMsg:    "allowedRepositoryVisibilities",
+		},
+		{
+			name: "empty_visibility",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"private", ""},
+			},
+			expectErr: true,
+			errMsg:    "allowedRepositoryVisibilities",
+		},
+		{
 			// A Forgejo instance served over http: the issuer identifies the
 			// token, the discovery URL is what actually gets fetched.
 			name: "http_issuer_with_https_discovery",
@@ -105,6 +134,47 @@ func TestConfig_ValidateConfig(t *testing.T) {
 				Audiences:               []string{"test-aud"},
 				AllowedRepositoryOwners: []string{"my-org"},
 			},
+		},
+		{
+			name: "valid_visibilities",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"private", "internal"},
+			},
+		},
+		{
+			name: "unknown_visibility_rejected",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"Private"},
+			},
+			expectErr: true,
+			errMsg:    "allowedRepositoryVisibilities",
+		},
+		{
+			// Visibility is matched exactly; a wildcard would disable the check.
+			name: "wildcard_visibility_rejected",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"*"},
+			},
+			expectErr: true,
+			errMsg:    "allowedRepositoryVisibilities",
+		},
+		{
+			// A missing or non-string claim reads as "", so an empty entry
+			// would let a token without the claim through.
+			name: "empty_visibility_rejected",
+			cfg: Config{
+				Audiences:                     []string{"test-aud"},
+				AllowedRepositoryOwners:       []string{"my-org"},
+				AllowedRepositoryVisibilities: []string{"private", ""},
+			},
+			expectErr: true,
+			errMsg:    "allowedRepositoryVisibilities",
 		},
 		{
 			// With a discoveryURL the issuer is only compared against the `iss`
@@ -220,12 +290,13 @@ func TestConfig_ValidateConfig(t *testing.T) {
 
 func TestCheckAllowLists(t *testing.T) {
 	tests := []struct {
-		name      string
-		owners    []string
-		repos     []string
-		raw       map[string]interface{}
-		expectErr bool
-		errMsg    string
+		name         string
+		owners       []string
+		repos        []string
+		visibilities []string
+		raw          map[string]interface{}
+		expectErr    bool
+		errMsg       string
 	}{
 		{
 			name:   "owner_allowed",
@@ -282,13 +353,72 @@ func TestCheckAllowLists(t *testing.T) {
 			expectErr: true,
 			errMsg:    "repository",
 		},
+		{
+			name:         "visibility_allowed",
+			owners:       []string{"my-org"},
+			visibilities: []string{"private", "internal"},
+			raw: map[string]interface{}{
+				"repository_owner":      "my-org",
+				"repository_visibility": "internal",
+			},
+		},
+		{
+			name:         "visibility_public_rejected",
+			owners:       []string{"my-org"},
+			visibilities: []string{"private", "internal"},
+			raw: map[string]interface{}{
+				"repository_owner":      "my-org",
+				"repository_visibility": "public",
+			},
+			expectErr: true,
+			errMsg:    "repository visibility \"public\"",
+		},
+		{
+			name:         "visibility_claim_missing_rejected",
+			owners:       []string{"my-org"},
+			visibilities: []string{"private", "internal"},
+			raw:          map[string]interface{}{"repository_owner": "my-org"},
+			expectErr:    true,
+			errMsg:       "repository visibility",
+		},
+		{
+			name:         "visibility_not_a_string_rejected",
+			owners:       []string{"my-org"},
+			visibilities: []string{"private"},
+			raw: map[string]interface{}{
+				"repository_owner":      "my-org",
+				"repository_visibility": []interface{}{"private"},
+			},
+			expectErr: true,
+			errMsg:    "repository visibility",
+		},
+		{
+			name:         "visibility_prefix_is_not_a_match",
+			owners:       []string{"my-org"},
+			visibilities: []string{"private"},
+			raw: map[string]interface{}{
+				"repository_owner":      "my-org",
+				"repository_visibility": "private-ish",
+			},
+			expectErr: true,
+			errMsg:    "repository visibility",
+		},
+		{
+			name:   "visibility_not_checked_when_unset",
+			owners: []string{"my-org"},
+			raw: map[string]interface{}{
+				"repository_owner":      "my-org",
+				"repository_visibility": "public",
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v := &Validator{
-				allowedRepositoryOwners: tt.owners,
-				allowedRepositories:     tt.repos,
+				allowedRepositoryOwners:       tt.owners,
+				allowedRepositories:           tt.repos,
+				allowedRepositoryVisibilities: tt.visibilities,
 			}
 			err := v.checkAllowLists(tt.raw)
 			if tt.expectErr {
