@@ -2,9 +2,9 @@
 
 Validates GitHub Actions OIDC tokens (JWTs issued by `https://token.actions.githubusercontent.com`) and generates SPIRE selectors that identify the caller by repository, workflow, branch, environment, and other GitHub-specific attributes.
 
-Uses the generic [JWT validator](../pkg/validator/jwt/) for signature verification, key discovery, and standard claim validation (issuer, audience, expiration). Adds GitHub-specific allowlist checks (repository owner, repository name) and selector generation on top.
+Uses the generic [JWT validator](../pkg/validator/jwt/) for signature verification, key discovery, and standard claim validation (issuer, audience, expiration). Adds GitHub-specific allowlist checks (repository owner, repository name, repository visibility) and selector generation on top.
 
-This plugin also validates **Forgejo Actions** OIDC tokens. Forgejo emits the same claim names in the same formats, including the default `sub` of `repo:<owner>/<repo>:ref:<ref>`; it simply emits fewer claims, and absent ones produce no selector. Point `issuerURL` at `<forgejo instance>/api/actions`.
+This plugin also validates **Forgejo Actions** OIDC tokens. Forgejo emits the same claim names in the same formats, including the default `sub` of `repo:<owner>/<repo>:ref:<ref>`; it simply emits fewer claims, and absent ones produce no selector. Point `issuerURL` at `<forgejo instance>/api/actions`. If your Forgejo instance does not emit the `repository_visibility` claim, leave `allowedRepositoryVisibilities` unset: when it is set, a token without the claim is rejected.
 
 ## Configuration
 
@@ -17,8 +17,9 @@ This plugin also validates **Forgejo Actions** OIDC tokens. Forgejo emits the sa
 | `audiences` | string array | **yes** | Expected JWT audience values. At least one entry required. |
 | `allowedRepositoryOwners` | string array | see note | GitHub organizations/users allowed. Supports trailing wildcard (`*`). At least one of `allowedRepositories` or `allowedRepositoryOwners` must be set. |
 | `allowedRepositories` | string array | see note | Repositories allowed in `owner/name` format. Supports trailing wildcard (`*`). At least one required if `allowedRepositoryOwners` is empty. |
+| `allowedRepositoryVisibilities` | string array | no | Allowed values of the `repository_visibility` claim: `public`, `private`, `internal`. Exact match, no wildcard. If unset or empty, visibility is not checked; a blank list item is a configuration error. A token without the claim is rejected, so leave it empty for an issuer that does not emit it. |
 
-When both `allowedRepositoryOwners` and `allowedRepositories` are set, the token must match **both** lists (AND logic).
+The token must match **every** list that is set (AND logic).
 
 **SPIFFE TLS does not verify the DNS name.** go-spiffe disables Go's hostname
 verification and replaces certificate validation entirely: the peer is identified
@@ -69,7 +70,7 @@ The `workflow_ref` and `job_workflow_ref` values decompose only when the path co
 
 1. **JWT signature verification** — fetches the JWKS via OIDC discovery against `discoveryURL` (defaulting to `issuerURL`), extracts the `kid` from the token header, and verifies the RSA/ECDSA signature.
 2. **Standard claim validation** — verifies `iss`, `aud`, and `exp` (30s clock leeway).
-3. **Allowlist check** — enforces `allowedRepositoryOwners` and/or `allowedRepositories` using suffix-wildcard matching.
+3. **Allowlist check** — enforces `allowedRepositoryOwners` and/or `allowedRepositories` using suffix-wildcard matching, and `allowedRepositoryVisibilities` using exact matching.
 4. **Replay detection** — the caller's replay cache (configurable `purposeMode`) prevents token reuse.
 
 ## Example configuration
@@ -85,10 +86,15 @@ auth:
           - "my-org"
         allowedRepositories:
           - "my-org/*"
+        allowedRepositoryVisibilities:
+          - "private"
+          - "internal"
 ```
 
 ## Security considerations
 
+- If an organization-wide allowlist should trust only non-public repositories, set `allowedRepositoryVisibilities` to `private` and `internal`. The plugin rejects tokens reporting `public` even if a registration entry does not require the `repository_visibility` selector. The check uses the visibility recorded in the token: unexpired tokens issued before the repository became public may still pass, and existing SVIDs are not revoked.
+- Repository visibility does not establish workflow trust. Keep untrusted pull request code out of privileged workflows such as `pull_request_target`, even in repositories covered by the visibility allowlist.
 - Use `repository_id` and `repository_owner_id` selectors for registration entry matching rather than `repository` / `repository_owner` — numeric IDs are immutable across renames and transfers.
 - `actor` and `actor_id` represent the human who *triggered* the workflow, not the workload identity. Do not use these as the sole discriminator in registration entries.
 - `workflow` is a mutable display name; prefer `job_workflow_ref` which is keyed on file path.
