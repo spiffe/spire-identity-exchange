@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"strings"
 	"testing"
 	"time"
 
@@ -453,12 +454,31 @@ func loadConfig(t *testing.T, doc string) (*Config, error) {
 	return cfg, nil
 }
 
+// loadNestedConfig decodes a plugin config nested under a "plugin" key, after
+// a prelude that defines anchors the config refers to.
+func loadNestedConfig(t *testing.T, prelude, doc string) (*Config, error) {
+	t.Helper()
+	full := prelude + "plugin:\n"
+	for _, line := range strings.Split(strings.TrimRight(doc, "\n"), "\n") {
+		full += "  " + line + "\n"
+	}
+	var node yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(full), &node))
+	root := node.Content[0]
+	cfg := &Config{}
+	if err := cfg.Unmarshal(root.Content[len(root.Content)-1]); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 func TestConfig_Unmarshal_Visibilities(t *testing.T) {
 	const base = "audiences: [test-aud]\nallowedRepositoryOwners: [my-org]\n"
 
 	tests := []struct {
 		name      string
 		doc       string
+		prelude   string
 		expect    []string
 		expectErr bool
 	}{
@@ -493,11 +513,44 @@ func TestConfig_Unmarshal_Visibilities(t *testing.T) {
 			doc:       "vis: &vis\n  -\n" + base + "allowedRepositoryVisibilities: *vis\n",
 			expectErr: true,
 		},
+		{
+			name:      "blank_item_from_merge_rejected",
+			doc:       "<<: {allowedRepositoryVisibilities: [~]}\n" + base,
+			expectErr: true,
+		},
+		{
+			name:      "blank_item_from_aliased_merge_rejected",
+			doc:       "<<: *shared\n" + base,
+			prelude:   "shared: &shared\n  allowedRepositoryVisibilities:\n    -\n",
+			expectErr: true,
+		},
+		{
+			name:   "explicit_list_overrides_merged_blank",
+			doc:    "<<: {allowedRepositoryVisibilities: [~]}\n" + base + "allowedRepositoryVisibilities: [private]\n",
+			expect: []string{"private"},
+		},
+		{
+			name:      "explicit_blank_overrides_merged_list",
+			doc:       "<<: {allowedRepositoryVisibilities: [private]}\n" + base + "allowedRepositoryVisibilities: [~]\n",
+			expectErr: true,
+		},
+		{
+			name:      "blank_item_under_aliased_key_rejected",
+			doc:       base + "*key : [~]\n",
+			prelude:   "name: &key allowedRepositoryVisibilities\n",
+			expectErr: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := loadConfig(t, tt.doc)
+			var cfg *Config
+			var err error
+			if tt.prelude == "" {
+				cfg, err = loadConfig(t, tt.doc)
+			} else {
+				cfg, err = loadNestedConfig(t, tt.prelude, tt.doc)
+			}
 			if tt.expectErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "allowedRepositoryVisibilities")
@@ -564,4 +617,30 @@ allowedRepositoryVisibilities: ["private"]
 	_, err = v.Validate(context.Background(), sign("public"), validator.X509Purpose())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `repository visibility "public"`)
+}
+
+// TestNewValidator_CopiesVisibilities checks that editing the caller's Config
+// after construction does not change the validator's visibility policy.
+func TestNewValidator_CopiesVisibilities(t *testing.T) {
+	cfg := Config{
+		Audiences:                     []string{"test-aud"},
+		AllowedRepositoryOwners:       []string{"my-org"},
+		AllowedRepositories:           []string{"my-org/*"},
+		AllowedRepositoryVisibilities: []string{"private"},
+	}
+	v, err := NewValidator(cfg)
+	require.NoError(t, err)
+
+	cfg.AllowedRepositoryVisibilities[0] = "public"
+
+	require.NoError(t, v.checkAllowLists(map[string]interface{}{
+		"repository_owner":      "my-org",
+		"repository":            "my-org/my-repo",
+		"repository_visibility": "private",
+	}))
+	require.Error(t, v.checkAllowLists(map[string]interface{}{
+		"repository_owner":      "my-org",
+		"repository":            "my-org/my-repo",
+		"repository_visibility": "public",
+	}))
 }

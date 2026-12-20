@@ -82,19 +82,22 @@ func rejectNullItems(raw *yaml.Node, key string) error {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
 	}
-	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		if mapping.Content[i].Value != key {
-			continue
-		}
-		seq := resolveAlias(mapping.Content[i+1])
-		if seq == nil || seq.Kind != yaml.SequenceNode {
-			continue
-		}
-		for _, item := range seq.Content {
-			item = resolveAlias(item)
-			if item != nil && item.Kind == yaml.ScalarNode && item.ShortTag() == "!!null" {
-				return fmt.Errorf("%s: empty entry on line %d", key, item.Line)
-			}
+	var fields map[string]yaml.Node
+	if err := mapping.Decode(&fields); err != nil {
+		return err
+	}
+	value, ok := fields[key]
+	if !ok {
+		return nil
+	}
+	seq := resolveAlias(&value)
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil
+	}
+	for _, item := range seq.Content {
+		item = resolveAlias(item)
+		if item != nil && item.Kind == yaml.ScalarNode && item.ShortTag() == "!!null" {
+			return fmt.Errorf("%s: empty entry on line %d", key, item.Line)
 		}
 	}
 	return nil
@@ -240,7 +243,7 @@ func NewValidator(cfg Config) (*Validator, error) {
 		jwtValidator:                  jv,
 		allowedRepositoryOwners:       cfg.AllowedRepositoryOwners,
 		allowedRepositories:           cfg.AllowedRepositories,
-		allowedRepositoryVisibilities: cfg.AllowedRepositoryVisibilities,
+		allowedRepositoryVisibilities: slices.Clone(cfg.AllowedRepositoryVisibilities),
 	}, nil
 }
 
