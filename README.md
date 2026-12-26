@@ -112,6 +112,7 @@ spire-identity-exchange supports pluggable authentication via a dynamic plugin s
 |---|---|---|---|
 | **GitHub Actions OIDC** (`github`) | GitHub Actions OIDC JWTs via JWKS | `github_actions` | [plugin_github.md](docs/plugin_github.md) |
 | **GitLab CI/CD OIDC** (`gitlab`) | GitLab CI/CD OIDC JWTs via JWKS | `gitlab_ci` | [plugin_gitlab.md](docs/plugin_gitlab.md) |
+| **Google Cloud service account** (`gcp_service_account`) | Google-signed service account ID tokens via JWKS | `gcp_service_account` | [plugin_gcp_service_account.md](docs/plugin_gcp_service_account.md) |
 | **Kubernetes PSAT** (`k8s_psat`) | K8s projected SA tokens via JWKS + TokenReview | `k8s_psat` | [plugin_k8s_psat.md](docs/plugin_k8s_psat.md) |
 | **SPIFFE SVID JWT** (`spiffe`) | Incoming SPIFFE SVID JWTs via JWKS | `spiffe` | [plugin_spiffe.md](docs/plugin_spiffe.md) |
 
@@ -431,7 +432,8 @@ pkg/
     allowlist.go                # Wildcard suffix matching
     registry/
       registry.go               # AllBuiltinPlugins map
-    jwt/                        # Generic JWT validator + key provider (base for github, gitlab, spiffe)
+    jwt/                        # Generic JWT validator + key provider (base for gcp, github, gitlab, spiffe)
+    gcp/                        # Google Cloud service account plugin
     github/                     # GitHub Actions OIDC plugin
     gitlab/                     # GitLab CI/CD OIDC plugin
     k8s/                        # Kubernetes PSAT plugin
