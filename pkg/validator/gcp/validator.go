@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 
 	"github.com/spiffe/spire-identity-exchange/pkg/validator"
@@ -19,8 +18,6 @@ const (
 	// configurable because Google always sets it to this value.
 	Issuer = "https://accounts.google.com"
 )
-
-var uniqueIDPattern = regexp.MustCompile(`^[0-9]+$`)
 
 func TokenValidatorLoaderGenerator() (validator.TokenValidatorLoader, error) {
 	return &Config{}, nil
@@ -49,7 +46,7 @@ func (c *Config) ValidateConfig() error {
 		return errors.New("at least one audience must be specified")
 	}
 	if len(c.AllowedServiceAccounts) == 0 {
-		return errors.New("at least one of allowedServiceAccounts must be specified")
+		return errors.New("at least one allowedServiceAccounts entry must be specified")
 	}
 	return nil
 }
