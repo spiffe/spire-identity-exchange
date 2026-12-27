@@ -63,13 +63,13 @@ func run() error {
 		logger = *rawLogger
 	}
 
-  spireClient, err := createSpireClient(cfg, &logger)
-  if err != nil {
-  	return err
-  }
-  if spireClient != nil {
-  	defer spireClient.Release()
-  }
+	spireClient, err := createSpireClient(cfg, &logger)
+	if err != nil {
+		return err
+	}
+	if spireClient != nil {
+		defer spireClient.Release()
+	}
 
 	// Initialize metrics (includes process and Go runtime metrics)
 	metricsServer := prommetrics.NewMetricsServer(
@@ -94,8 +94,7 @@ func run() error {
 		return err
 	}
 
-	// Only initialize validators if a gRPC listener is enabled, on either
-	// certificate source.
+	// Only initialize validators if a gRPC listener is enabled.
 	if cfg.Server.AnyGRPCEnabled() {
 		if githubOIDCValidator == nil && k8sSATokenValidator == nil && len(cfg.Auth.Plugins) == 0 {
 			logger.Error("at least one authentication method must be enabled")

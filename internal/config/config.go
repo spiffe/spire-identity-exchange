@@ -51,13 +51,15 @@ type SpireIdentityExchangeConfig struct {
 
 // ServerConfig contains HTTP server configuration.
 //
-// Serving is a two-axis matrix: protocol (gRPC or REST) crossed with certificate
-// source (a file on disk under tls, or this process's own X509-SVID under spiffe).
-// All four listeners are independent and can run at once.
+// Serving is a two-axis matrix: protocol (gRPC or REST) crossed with transport
+// security (or none at all under plaintext, a certificate on disk under tls,
+// or this process's own X509-SVID under SPIFFE). All six listeners are independent and
+// can run at once.
 type ServerConfig struct {
-	MetricsPort int                `yaml:"metricsPort"`
-	TLS         TLSConfig          `yaml:"tls"`
-	SPIFFE      SPIFFEServerConfig `yaml:"spiffe"`
+	MetricsPort int                   `yaml:"metricsPort"`
+	Plaintext   PlaintextServerConfig `yaml:"plaintext"`
+	TLS         TLSConfig             `yaml:"tls"`
+	SPIFFE      SPIFFEServerConfig    `yaml:"spiffe"`
 
 	// Removed keys. Retained only so a config written against the old schema
 	// fails with a message naming the replacement — yaml.Unmarshal ignores
@@ -67,7 +69,7 @@ type ServerConfig struct {
 	RestPort int `yaml:"restPort"`
 }
 
-// ListenerConfig is one protocol surface on one certificate source.
+// ListenerConfig is one protocol surface on one transport.
 type ListenerConfig struct {
 	Enable bool `yaml:"enable"`
 	Port   int  `yaml:"port"`
@@ -76,6 +78,13 @@ type ListenerConfig struct {
 // Enabled reports whether this listener should be started. A zero port means
 // disabled even when enable is true.
 func (l ListenerConfig) Enabled() bool { return l.Enable && l.Port != 0 }
+
+// PlaintextServerConfig configures listeners served without TLS: gRPC over
+// cleartext HTTP/2 and REST over plain HTTP.
+type PlaintextServerConfig struct {
+	GRPC ListenerConfig `yaml:"grpc"`
+	REST ListenerConfig `yaml:"rest"`
+}
 
 // TLSConfig configures the listeners served with a certificate loaded from disk.
 type TLSConfig struct {
@@ -94,29 +103,42 @@ type SPIFFEServerConfig struct {
 	REST ListenerConfig `yaml:"rest"`
 }
 
+// PlaintextEnabled reports whether any listener is served without TLS.
+func (c *ServerConfig) PlaintextEnabled() bool {
+	return c.Plaintext.GRPC.Enabled() || c.Plaintext.REST.Enabled()
+}
+
 // FileTLSEnabled reports whether any listener needs the on-disk certificate.
-func (c *ServerConfig) FileTLSEnabled() bool { return c.TLS.GRPC.Enabled() || c.TLS.REST.Enabled() }
+func (c *ServerConfig) FileTLSEnabled() bool {
+	return c.TLS.GRPC.Enabled() || c.TLS.REST.Enabled()
+}
 
 // SPIFFEEnabled reports whether any listener needs a server X509-SVID.
 func (c *ServerConfig) SPIFFEEnabled() bool {
 	return c.SPIFFE.GRPC.Enabled() || c.SPIFFE.REST.Enabled()
 }
 
-// AnyGRPCEnabled reports whether any gRPC listener is enabled, on either
-// certificate source.
-func (c *ServerConfig) AnyGRPCEnabled() bool { return c.TLS.GRPC.Enabled() || c.SPIFFE.GRPC.Enabled() }
+// AnyGRPCEnabled reports whether any gRPC listener is enabled on any transport.
+func (c *ServerConfig) AnyGRPCEnabled() bool {
+	return c.Plaintext.GRPC.Enabled() || c.TLS.GRPC.Enabled() || c.SPIFFE.GRPC.Enabled()
+}
 
-// AnyRESTEnabled reports whether any REST listener is enabled, on either
-// certificate source.
-func (c *ServerConfig) AnyRESTEnabled() bool { return c.TLS.REST.Enabled() || c.SPIFFE.REST.Enabled() }
+// AnyRESTEnabled reports whether any REST listener is enabled on any transport.
+func (c *ServerConfig) AnyRESTEnabled() bool {
+	return c.Plaintext.REST.Enabled() || c.TLS.REST.Enabled() || c.SPIFFE.REST.Enabled()
+}
 
 // AnyEnabled reports whether there is anything at all to serve.
-func (c *ServerConfig) AnyEnabled() bool { return c.FileTLSEnabled() || c.SPIFFEEnabled() }
+func (c *ServerConfig) AnyEnabled() bool {
+	return c.AnyGRPCEnabled() || c.AnyRESTEnabled()
+}
 
 // NamedListeners returns every listener paired with its config key, enabled or
 // not, in a stable order. Callers filter on ListenerConfig.Enabled().
 func (c *ServerConfig) NamedListeners() []NamedListener {
 	return []NamedListener{
+		{Name: "server.plaintext.grpc", Config: c.Plaintext.GRPC},
+		{Name: "server.plaintext.rest", Config: c.Plaintext.REST},
 		{Name: "server.tls.grpc", Config: c.TLS.GRPC},
 		{Name: "server.tls.rest", Config: c.TLS.REST},
 		{Name: "server.spiffe.grpc", Config: c.SPIFFE.GRPC},
@@ -133,11 +155,11 @@ type NamedListener struct {
 
 // AuthConfig contains Authentication configuration
 type AuthConfig struct {
-	Plugins            PluginConfigs                                      `yaml:"plugins"`
-	Stacks             StackConfigs                                       `yaml:"stacks"`
-	PassthroughPlugins *bool                                              `yaml:"passthroughPlugins"`
-	LoadedPlugins map[string]validator.TokenValidatorAndSelectorGenerator `yaml:"-"`
-	LoadedStacks  map[string]validator.TokenValidatorAndSelectorGenerator `yaml:"-"`
+	Plugins            PluginConfigs                                           `yaml:"plugins"`
+	Stacks             StackConfigs                                            `yaml:"stacks"`
+	PassthroughPlugins *bool                                                   `yaml:"passthroughPlugins"`
+	LoadedPlugins      map[string]validator.TokenValidatorAndSelectorGenerator `yaml:"-"`
+	LoadedStacks       map[string]validator.TokenValidatorAndSelectorGenerator `yaml:"-"`
 }
 
 // PluginConfigs maps plugin name to its config. Both sections are mappings
@@ -326,7 +348,7 @@ type K8sSATokenConfig struct {
 // separately after this runs.
 func (c *AuthConfig) Validate(defaultWorkloadAPISocketPath string) error {
 	passthroughPlugins := true
-	if (c.PassthroughPlugins != nil && *c.PassthroughPlugins == false) {
+	if c.PassthroughPlugins != nil && *c.PassthroughPlugins == false {
 		passthroughPlugins = false
 	}
 	// Names are map keys, so duplicates are impossible; the maps are walked in
@@ -447,8 +469,8 @@ func (c *ServerConfig) Validate() error {
 		usedPorts[l.Config.Port] = l.Name
 	}
 
-	// Only the file-sourced listeners need a certificate on disk. A SPIFFE-only
-	// deployment legitimately has no certFile/keyFile at all.
+	// Only the file-sourced listeners need a certificate on disk. A deployment
+	// using only spiffe or plaintext listeners legitimately has no certFile/keyFile.
 	if c.FileTLSEnabled() {
 		if c.TLS.CertFile == "" {
 			errs = append(errs, errors.New("server.tls.certFile path is required when a server.tls listener is enabled"))
@@ -465,7 +487,8 @@ func (c *ServerConfig) Validate() error {
 
 	if !c.AnyEnabled() {
 		errs = append(errs, errors.New("no listener enabled: set a nonzero port and enable on at least one of "+
-			"server.tls.grpc, server.tls.rest, server.spiffe.grpc, server.spiffe.rest"))
+			"server.plaintext.grpc, server.plaintext.rest, server.tls.grpc, server.tls.rest, "+
+			"server.spiffe.grpc, server.spiffe.rest"))
 	}
 
 	return errors.Join(errs...)

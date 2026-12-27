@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"net"
 
-	githuboidc "github.com/spiffe/spire-identity-exchange/internal/github-oidc"
-	k8ssatoken "github.com/spiffe/spire-identity-exchange/internal/k8s-sa-token"
 	"github.com/spiffe/spire-identity-exchange/internal/cache"
 	"github.com/spiffe/spire-identity-exchange/internal/config"
+	githuboidc "github.com/spiffe/spire-identity-exchange/internal/github-oidc"
+	k8ssatoken "github.com/spiffe/spire-identity-exchange/internal/k8s-sa-token"
 	prommetrics "github.com/spiffe/spire-identity-exchange/internal/metrics/prometheus"
 	"github.com/spiffe/spire-identity-exchange/internal/service"
 	"github.com/spiffe/spire-identity-exchange/pkg/validator"
@@ -20,7 +20,7 @@ import (
 
 func createSpireClient(cfg *config.SpireIdentityExchangeConfig, logger *zap.Logger) (service.SpireClient, error) {
 	socketPath := cfg.SPIRE.UnixSocketPath
-	if cfg.Server.TLS.GRPC.Enabled() && (cfg.GitHubOIDC.Enabled || cfg.K8sSAToken.Enabled) {
+	if cfg.Server.AnyGRPCEnabled() && (cfg.GitHubOIDC.Enabled || cfg.K8sSAToken.Enabled) {
 		if socketPath == "" {
 			logger.Error("unix_socket_path is required")
 			return nil, fmt.Errorf("unix_socket_path is required")
@@ -42,7 +42,7 @@ func createLegacyValidators(ctx context.Context, cfg *config.SpireIdentityExchan
 	var githubOIDCValidator validator.TokenValidator
 	var k8sSATokenValidator validator.TokenValidator
 
-	if cfg.Server.TLS.GRPC.Enabled() {
+	if cfg.Server.AnyGRPCEnabled() {
 		if cfg.GitHubOIDC.Enabled {
 			v, err := githuboidc.NewValidator(ctx, cfg.GitHubOIDC, appMetrics, logger)
 			if err != nil {

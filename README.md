@@ -212,6 +212,12 @@ Authentication methods are configured under `auth.plugins`, a mapping keyed by p
   "server": {
     "metricsPort": 9090,    // Prometheus metrics port
 
+    // Listeners served without TLS (off by default; see Listeners below).
+    "plaintext": {
+      "grpc": { "enable": false, "port": 8080 },
+      "rest": { "enable": false, "port": 8081 }
+    },
+
     // Listeners served with a certificate loaded from disk.
     "tls": {
       "certFile": "certs/server.crt",
@@ -272,9 +278,10 @@ At least one plugin must be configured in `auth.plugins`.
 
 ### Listeners
 
-Serving is a two-axis matrix: protocol (gRPC or REST) crossed with certificate source. All four
-listeners are independent and can run at the same time.
+Serving is a two-axis matrix: protocol (gRPC or REST) crossed with transport security. All six listeners are independent and can run at the same time.
 
+- `server.plaintext.*` listeners are served without TLS: gRPC over cleartext HTTP/2 and REST over plain HTTP. No certificate is needed. **Bearer tokens and issued private keys are sent
+  unencrypted**
 - `server.tls.*` listeners are served with the certificate at `server.tls.certFile` /
   `keyFile`, reloaded from disk every five minutes. Those two paths are only required when a
   `server.tls` listener is enabled.
@@ -283,8 +290,8 @@ listeners are independent and can run at the same time.
   files are involved, so a SPIFFE-only deployment needs none. This requires a SPIRE registration
   entry matching the exchange process; startup fails with a timeout if no SVID arrives.
 
-Client authentication is identical on all four: callers present a bearer token, and the SPIFFE
-listeners do not request a client certificate.
+Client authentication is identical on all six: callers present a bearer token, and no listener
+requests a client certificate.
 
 A listener runs when `enable` is true **and** `port` is nonzero — `port: 0` disables it either way.
 At least one listener must be enabled.

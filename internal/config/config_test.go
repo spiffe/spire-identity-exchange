@@ -52,6 +52,22 @@ func TestServerConfigPredicates(t *testing.T) {
 		}
 	}
 
+	if cfg.PlaintextEnabled() {
+		t.Error("PlaintextEnabled() = true with only TLS listeners enabled")
+	}
+
+	plainGRPC := ServerConfig{Plaintext: PlaintextServerConfig{GRPC: listener(8080)}}
+	if !plainGRPC.PlaintextEnabled() || !plainGRPC.AnyGRPCEnabled() || !plainGRPC.AnyEnabled() {
+		t.Error("plaintext gRPC listener not reported as enabled")
+	}
+	if plainGRPC.AnyRESTEnabled() || plainGRPC.FileTLSEnabled() || plainGRPC.SPIFFEEnabled() {
+		t.Error("plaintext gRPC listener reported as REST, file TLS or SPIFFE")
+	}
+	plainREST := ServerConfig{Plaintext: PlaintextServerConfig{REST: listener(8081)}}
+	if !plainREST.PlaintextEnabled() || !plainREST.AnyRESTEnabled() || !plainREST.AnyEnabled() {
+		t.Error("plaintext REST listener not reported as enabled")
+	}
+
 	empty := ServerConfig{MetricsPort: 4950}
 	if empty.AnyEnabled() {
 		t.Error("AnyEnabled() = true for a config with no listeners")
@@ -82,19 +98,36 @@ func TestServerConfigValidate(t *testing.T) {
 		wantErr string // substring; empty means Validate must succeed
 	}{
 		{
-			name: "spiffe only needs no certificate files",
+			name: "plaintext needs no certificate files",
+			cfg: ServerConfig{
+				MetricsPort: 4950,
+				Plaintext:   PlaintextServerConfig{GRPC: listener(8080), REST: listener(8081)},
+			},
+		},
+		{
+			name: "spiffe needs no certificate files",
 			cfg: ServerConfig{
 				MetricsPort: 4950,
 				SPIFFE:      SPIFFEServerConfig{GRPC: listener(8543), REST: listener(8544)},
 			},
 		},
 		{
-			name: "all four listeners",
+			name: "all six listeners",
 			cfg: ServerConfig{
 				MetricsPort: 4950,
+				Plaintext:   PlaintextServerConfig{GRPC: listener(8080), REST: listener(8081)},
 				TLS:         TLSConfig{CertFile: certFile, KeyFile: keyFile, GRPC: listener(8443), REST: listener(8444)},
 				SPIFFE:      SPIFFEServerConfig{GRPC: listener(8543), REST: listener(8544)},
 			},
+		},
+		{
+			name: "TLS port colliding with a plaintext listener",
+			cfg: ServerConfig{
+				MetricsPort: 4950,
+				Plaintext:   PlaintextServerConfig{GRPC: listener(8543)},
+				SPIFFE:      SPIFFEServerConfig{GRPC: listener(8543)},
+			},
+			wantErr: "server.spiffe.grpc.port 8543 collides with server.plaintext.grpc",
 		},
 		{
 			name: "enabled with zero port is disabled, not an error",
@@ -260,6 +293,8 @@ func TestRepoConfigsDecode(t *testing.T) {
 		"SIX_SPIFFE_GRPC_PORT":   "8543",
 		"SIX_SPIFFE_REST_ENABLE": "false",
 		"SIX_SPIFFE_REST_PORT":   "8544",
+		// SIX_PLAINTEXT_* stay unset so that env files that predate them still
+		// load with the plaintext listeners off.
 	} {
 		t.Setenv(k, v)
 	}
@@ -306,6 +341,9 @@ func TestRepoConfigsDecode(t *testing.T) {
 			want := [4]bool{c.tlsGRPC, c.tlsREST, c.spiffeGRPC, c.spiffeREST}
 			if got != want {
 				t.Errorf("listeners [tls.grpc tls.rest spiffe.grpc spiffe.rest] = %v, want %v", got, want)
+			}
+			if cfg.Server.PlaintextEnabled() {
+				t.Error("a plaintext listener is enabled in a shipped config")
 			}
 			if cfg.Server.GrpcPort != 0 || cfg.Server.RestPort != 0 {
 				t.Errorf("removed keys still present: grpcPort=%d restPort=%d", cfg.Server.GrpcPort, cfg.Server.RestPort)
