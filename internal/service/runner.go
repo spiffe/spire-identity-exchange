@@ -27,6 +27,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
 )
 
@@ -130,10 +131,10 @@ const (
 // listenerPlan is a listener we intend to open, resolved from configuration
 // before anything is bound.
 type listenerPlan struct {
-	name string // "tls.grpc" | "tls.rest" | "spiffe.grpc" | "spiffe.rest"
+	name string // e.g. "plaintext.grpc", "tls.grpc", or "spiffe.rest"
 	kind serverKind
 	port int
-	tls  *tls.Config
+	tls  *tls.Config // nil serves plaintext
 }
 
 // serverEntry is one bound listener plus its lifecycle hooks. Binding is
@@ -227,7 +228,7 @@ func newSPIFFETLSConfig(ctx context.Context, client *workloadapi.Client, timeout
 }
 
 // listenerPlans resolves the enabled listeners, in a stable order, pairing each
-// with the TLS config for its certificate source.
+// with the TLS config for its certificate source, or nil for plaintext.
 func listenerPlans(cfg *config.SpireIdentityExchangeConfig, fileTLS, spiffeTLS *tls.Config) []listenerPlan {
 	// Each candidate carries the ListenerConfig it came from, so the port and the
 	// enable flag are read from one value and cannot drift apart.
@@ -237,6 +238,8 @@ func listenerPlans(cfg *config.SpireIdentityExchangeConfig, fileTLS, spiffeTLS *
 		listener config.ListenerConfig
 		tls      *tls.Config
 	}{
+		{"plaintext.grpc", kindGRPC, cfg.Server.Plaintext.GRPC, nil},
+		{"plaintext.rest", kindREST, cfg.Server.Plaintext.REST, nil},
 		{"tls.grpc", kindGRPC, cfg.Server.TLS.GRPC, fileTLS},
 		{"tls.rest", kindREST, cfg.Server.TLS.REST, fileTLS},
 		{"spiffe.grpc", kindGRPC, cfg.Server.SPIFFE.GRPC, spiffeTLS},
@@ -259,17 +262,23 @@ func listenerPlans(cfg *config.SpireIdentityExchangeConfig, fileTLS, spiffeTLS *
 }
 
 // newServerEntry wires a bound listener to a protocol implementation. Both the
-// gRPC handler and the REST handler are shared across entries — only the TLS
-// config differs between the two certificate sources.
+// gRPC handler and the REST handler are shared across entries — only the
+// transport security differs between them.
 func newServerEntry(p listenerPlan, ln net.Listener, grpcHandler proto.SpireIdentityExchangeApiServer, restHandler http.Handler) *serverEntry {
 	e := &serverEntry{name: p.name, port: p.port, ln: ln}
 
 	switch p.kind {
 	case kindGRPC:
 		// Credentials are bound to the server, not the listener, so each
-		// certificate source needs its own grpc.Server even though one server
-		// can serve several listeners.
-		srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(p.tls)))
+		// transport needs its own grpc.Server even though one server can serve
+		// several listeners.
+		var creds credentials.TransportCredentials
+		if p.tls == nil {
+			creds = insecure.NewCredentials()
+		} else {
+			creds = credentials.NewTLS(p.tls)
+		}
+		srv := grpc.NewServer(grpc.Creds(creds))
 		proto.RegisterSpireIdentityExchangeApiServer(srv, grpcHandler)
 		reflection.Register(srv)
 		e.serve = func() error { return srv.Serve(ln) }
@@ -280,16 +289,20 @@ func newServerEntry(p listenerPlan, ln net.Listener, grpcHandler proto.SpireIden
 
 	case kindREST:
 		srv := &http.Server{
-			Handler: restHandler,
-			// http.Server mutates TLSConfig (NextProtos), so the two REST
-			// listeners must not share one *tls.Config.
-			TLSConfig:         p.tls.Clone(),
+			Handler:           restHandler,
 			ReadHeaderTimeout: httpReadHeaderTimeout,
 			ReadTimeout:       httpReadTimeout,
 			WriteTimeout:      httpWriteTimeout,
 			IdleTimeout:       httpIdleTimeout,
 		}
-		e.serve = func() error { return srv.ServeTLS(ln, "", "") }
+		if p.tls == nil {
+			e.serve = func() error { return srv.Serve(ln) }
+		} else {
+			// http.Server mutates TLSConfig (NextProtos), so listeners must not
+			// share one *tls.Config.
+			srv.TLSConfig = p.tls.Clone()
+			e.serve = func() error { return srv.ServeTLS(ln, "", "") }
+		}
 		e.graceful = func(shutdownCtx context.Context) { _ = srv.Shutdown(shutdownCtx) }
 		// Shutdown does not wait on hijacked connections; Close is the escalation.
 		e.force = func() { _ = srv.Close() }
@@ -401,6 +414,10 @@ func runSpireIdentityExchangeServer(
 		}
 	}
 
+	if cfg.Server.PlaintextEnabled() {
+		logger.Warn("serving without TLS on the server.plaintext listeners: bearer tokens and issued private keys are sent unencrypted")
+	}
+
 	// Start key syncers for any validator that supports it
 	for _, v := range []validator.TokenValidator{githubOIDCValidator, k8sSATokenValidator} {
 		if v == nil {
@@ -490,7 +507,7 @@ func runSpireIdentityExchangeServer(
 		}()
 	}
 
-	// --- REST handler, built once and shared by both REST listeners ---
+	// --- REST handler, built once and shared by every REST listener ---
 	// The handlers are stateless closures and ServeMux is safe for concurrent use.
 	var restHandler http.Handler
 	if cfg.Server.AnyRESTEnabled() {
@@ -693,7 +710,7 @@ func handleGetX509SVID(cfg *config.SpireIdentityExchangeConfig, cache *trustBund
 		switch format {
 		case "spiffe-fd-tar":
 			w.Header().Set("Content-Type", "application/x-tar")
-			t, err := createInMemTar(cfg.SPIRE.TrustDomain, resp.Key + resp.Cert, resp.Bundle)
+			t, err := createInMemTar(cfg.SPIRE.TrustDomain, resp.Key+resp.Cert, resp.Bundle)
 			if err != nil {
 				logger.Error("response tar failed", zap.Error(err))
 				http.Error(w, "tarring failed", http.StatusInternalServerError)

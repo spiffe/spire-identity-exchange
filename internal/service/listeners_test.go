@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,11 +22,15 @@ import (
 
 	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
+	proto "github.com/spiffe/spire-identity-exchange/api"
 	"github.com/spiffe/spire-identity-exchange/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const testSPIFFEID = "spiffe://example.org/service/test"
@@ -200,6 +205,17 @@ func TestListenerPlans(t *testing.T) {
 			server: config.ServerConfig{},
 		},
 		{
+			name: "plaintext only",
+			server: config.ServerConfig{Plaintext: config.PlaintextServerConfig{
+				GRPC: config.ListenerConfig{Enable: true, Port: 8080},
+				REST: config.ListenerConfig{Enable: true, Port: 8081},
+			}},
+			want: []want{
+				{"plaintext.grpc", kindGRPC, 8080, nil},
+				{"plaintext.rest", kindREST, 8081, nil},
+			},
+		},
+		{
 			name: "file only",
 			server: config.ServerConfig{TLS: config.TLSConfig{
 				GRPC: config.ListenerConfig{Enable: true, Port: 8443},
@@ -222,8 +238,12 @@ func TestListenerPlans(t *testing.T) {
 			},
 		},
 		{
-			name: "all four",
+			name: "all six",
 			server: config.ServerConfig{
+				Plaintext: config.PlaintextServerConfig{
+					GRPC: config.ListenerConfig{Enable: true, Port: 8080},
+					REST: config.ListenerConfig{Enable: true, Port: 8081},
+				},
 				TLS: config.TLSConfig{
 					GRPC: config.ListenerConfig{Enable: true, Port: 8443},
 					REST: config.ListenerConfig{Enable: true, Port: 8444},
@@ -234,6 +254,8 @@ func TestListenerPlans(t *testing.T) {
 				},
 			},
 			want: []want{
+				{"plaintext.grpc", kindGRPC, 8080, nil},
+				{"plaintext.rest", kindREST, 8081, nil},
 				{"tls.grpc", kindGRPC, 8443, fileTLS},
 				{"tls.rest", kindREST, 8444, fileTLS},
 				{"spiffe.grpc", kindGRPC, 8543, spiffeTLS},
@@ -286,7 +308,7 @@ func TestListenerPlans(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Four-listener startup and shutdown
+// Six-listener startup and shutdown
 // ---------------------------------------------------------------------------
 
 // testFreePorts reserves n ports and releases them. There is an inherent race
@@ -322,7 +344,7 @@ func testDialLeaf(t *testing.T, port int, cfg *tls.Config) (*x509.Certificate, e
 	return certs[0], nil
 }
 
-func testWaitForPort(t *testing.T, port int) {
+func testWaitForTlsPort(t *testing.T, port int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -342,11 +364,39 @@ func testWaitForPort(t *testing.T, port int) {
 	}
 }
 
-// TestRunBindsAllFourListeners covers the whole startup path: both certificate
-// sources resolved, four listeners bound before any of them serves, each serving
-// the certificate for its own source, and a clean shutdown that releases every
-// port.
-func TestRunBindsAllFourListeners(t *testing.T) {
+// testPlaintextGRPC sends a request without plugins over cleartext HTTP/2.
+func testPlaintextGRPC(t *testing.T, port int) {
+	t.Helper()
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = proto.NewSpireIdentityExchangeApiClient(conn).MintCertificate(ctx, &proto.MintCertificateRequest{
+		AuthMethod: &proto.MintCertificateRequest_PluginAuthList{PluginAuthList: &proto.PluginAuthList{}},
+	})
+
+	// InvalidArgument means the request reached the handler
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "plaintext gRPC listener on %d: %v", port, err)
+}
+
+// testPlaintextREST sends an unauthenticated request over plain HTTP.
+func testPlaintextREST(t *testing.T, port int) {
+	t.Helper()
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Post(fmt.Sprintf("http://127.0.0.1:%d/api/v1/svid/test/x509", port), "", nil)
+	require.NoError(t, err, "plaintext REST listener on %d", port)
+	defer func() { _ = resp.Body.Close() }()
+
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode) // 401 means the request was handled successfully
+}
+
+// TestRunBindsAllSixListeners covers the whole startup path: both certificate
+// sources resolved, six listeners bound before any of them serves, the TLS ones
+// each serving the certificate for their own source, the plaintext ones answering
+// unencrypted requests, and a clean shutdown that releases every port.
+func TestRunBindsAllSixListeners(t *testing.T) {
 	certPath, keyPath := testSelfSignedCertFiles(t)
 	resp, ca := testSVIDResponse(t, testSPIFFEID)
 	sock := startFakeWorkloadAPI(t, resp)
@@ -354,8 +404,8 @@ func TestRunBindsAllFourListeners(t *testing.T) {
 	// Retry on a lost port race rather than failing the suite for it.
 	var runErr error
 	for attempt := 1; ; attempt++ {
-		ports := testFreePorts(t, 4)
-		runErr = runFourListeners(t, cfg4(certPath, keyPath, sock, ports), ports, ca)
+		ports := testFreePorts(t, 6)
+		runErr = runSixListeners(t, cfg6(certPath, keyPath, sock, ports), ports, ca)
 		if runErr == nil || !strings.Contains(runErr.Error(), "failed to bind") || attempt == 3 {
 			break
 		}
@@ -364,7 +414,7 @@ func TestRunBindsAllFourListeners(t *testing.T) {
 	require.NoError(t, runErr)
 }
 
-func cfg4(certPath, keyPath, sock string, ports []int) *config.SpireIdentityExchangeConfig {
+func cfg6(certPath, keyPath, sock string, ports []int) *config.SpireIdentityExchangeConfig {
 	return &config.SpireIdentityExchangeConfig{
 		SPIRE: config.SPIREConfig{
 			TrustDomain:             "example.org",
@@ -376,21 +426,25 @@ func cfg4(certPath, keyPath, sock string, ports []int) *config.SpireIdentityExch
 		},
 		Server: config.ServerConfig{
 			MetricsPort: 0, // Run does not start the metrics server.
+			Plaintext: config.PlaintextServerConfig{
+				GRPC: config.ListenerConfig{Enable: true, Port: ports[0]},
+				REST: config.ListenerConfig{Enable: true, Port: ports[1]},
+			},
 			TLS: config.TLSConfig{
 				CertFile: certPath,
 				KeyFile:  keyPath,
-				GRPC:     config.ListenerConfig{Enable: true, Port: ports[0]},
-				REST:     config.ListenerConfig{Enable: true, Port: ports[1]},
+				GRPC:     config.ListenerConfig{Enable: true, Port: ports[2]},
+				REST:     config.ListenerConfig{Enable: true, Port: ports[3]},
 			},
 			SPIFFE: config.SPIFFEServerConfig{
-				GRPC: config.ListenerConfig{Enable: true, Port: ports[2]},
-				REST: config.ListenerConfig{Enable: true, Port: ports[3]},
+				GRPC: config.ListenerConfig{Enable: true, Port: ports[4]},
+				REST: config.ListenerConfig{Enable: true, Port: ports[5]},
 			},
 		},
 	}
 }
 
-func runFourListeners(t *testing.T, cfg *config.SpireIdentityExchangeConfig, ports []int, ca *x509.Certificate) error {
+func runSixListeners(t *testing.T, cfg *config.SpireIdentityExchangeConfig, ports []int, ca *x509.Certificate) error {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
 
@@ -413,9 +467,12 @@ func runFourListeners(t *testing.T, cfg *config.SpireIdentityExchangeConfig, por
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	for _, p := range ports {
-		testWaitForPort(t, p)
+	for _, p := range ports[2:6] {
+		testWaitForTlsPort(t, p)
 	}
+
+	testPlaintextGRPC(t, ports[0])
+	testPlaintextREST(t, ports[1])
 
 	// The file-sourced listeners present the self-signed cert, which carries
 	// DNS:localhost, so ordinary verification applies.
@@ -424,7 +481,7 @@ func runFourListeners(t *testing.T, cfg *config.SpireIdentityExchangeConfig, por
 	require.NoError(t, err)
 	require.True(t, fileRoots.AppendCertsFromPEM(pemBytes))
 
-	for _, p := range ports[:2] {
+	for _, p := range ports[2:4] {
 		leaf, err := testDialLeaf(t, p, &tls.Config{
 			ServerName: "localhost",
 			RootCAs:    fileRoots,
@@ -441,7 +498,7 @@ func runFourListeners(t *testing.T, cfg *config.SpireIdentityExchangeConfig, por
 	svidRoots := x509.NewCertPool()
 	svidRoots.AddCert(ca)
 
-	for _, p := range ports[2:] {
+	for _, p := range ports[4:6] {
 		leaf, err := testDialLeaf(t, p, &tls.Config{
 			InsecureSkipVerify: true, //nolint:gosec // SVIDs have no DNS SAN; verified explicitly below
 			MinVersion:         tls.VersionTLS13,
